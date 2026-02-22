@@ -13,6 +13,14 @@ import (
 	"time"
 )
 
+// Cleanup goroutine interval bounds. The interval is clamped to this range
+// so tiny windows don't cause aggressive ticking and long windows don't
+// delay eviction excessively.
+const (
+	minCleanupInterval = time.Second
+	maxCleanupInterval = time.Minute
+)
+
 type clientWindow struct {
 	timestamps []time.Time
 }
@@ -93,6 +101,12 @@ func NewRateLimiter(limit int, window time.Duration, opts ...Option) *RateLimite
 	return rl
 }
 
+// Limit returns the maximum number of requests allowed per window.
+func (rl *RateLimiter) Limit() int { return rl.limit }
+
+// Window returns the sliding window duration.
+func (rl *RateLimiter) Window() time.Duration { return rl.window }
+
 // Allow reports whether a request for the given key is permitted.
 // It returns true if the request is within the rate limit, false otherwise.
 //
@@ -133,9 +147,7 @@ func (rl *RateLimiter) AllowWithInfo(key string) (allowed bool, remaining int, r
 
 	cw.timestamps = append(cw.timestamps, now)
 	remaining = rl.limit - len(cw.timestamps)
-	if len(cw.timestamps) > 0 {
-		resetAt = cw.timestamps[0].Add(rl.window)
-	}
+	resetAt = cw.timestamps[0].Add(rl.window)
 	return true, remaining, resetAt
 }
 
@@ -175,15 +187,13 @@ func (rl *RateLimiter) Stop() {
 
 // cleanup periodically removes map entries for keys with no active
 // timestamps, preventing unbounded memory growth from short-lived clients.
-// The interval is clamped to [1s, 1min] so tiny windows don't cause
-// aggressive ticking and long windows don't delay eviction excessively.
 func (rl *RateLimiter) cleanup() {
 	interval := rl.window
-	if interval > time.Minute {
-		interval = time.Minute
+	if interval > maxCleanupInterval {
+		interval = maxCleanupInterval
 	}
-	if interval < time.Second {
-		interval = time.Second
+	if interval < minCleanupInterval {
+		interval = minCleanupInterval
 	}
 
 	ticker := time.NewTicker(interval)

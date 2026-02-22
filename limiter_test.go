@@ -9,6 +9,9 @@ import (
 	"time"
 )
 
+// testEpoch is the base time used across fake-clock tests.
+var testEpoch = time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC)
+
 // testClock provides a mutex-protected fake clock safe for concurrent use
 // by both the test goroutine and the background cleanup goroutine.
 type testClock struct {
@@ -63,7 +66,7 @@ func TestPerUserIsolation(t *testing.T) {
 }
 
 func TestWindowExpiry(t *testing.T) {
-	clock := newTestClock(time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC))
+	clock := newTestClock(testEpoch)
 	rl := NewRateLimiter(2, time.Minute, WithClock(clock.Now))
 	defer rl.Stop()
 
@@ -82,7 +85,7 @@ func TestWindowExpiry(t *testing.T) {
 }
 
 func TestWindowPartialExpiry(t *testing.T) {
-	clock := newTestClock(time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC))
+	clock := newTestClock(testEpoch)
 	rl := NewRateLimiter(2, time.Minute, WithClock(clock.Now))
 	defer rl.Stop()
 
@@ -249,7 +252,7 @@ func TestRemaining(t *testing.T) {
 }
 
 func TestRemainingReplenishes(t *testing.T) {
-	clock := newTestClock(time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC))
+	clock := newTestClock(testEpoch)
 	rl := NewRateLimiter(2, time.Minute, WithClock(clock.Now))
 	defer rl.Stop()
 
@@ -267,7 +270,7 @@ func TestRemainingReplenishes(t *testing.T) {
 }
 
 func TestAllowWithInfoReturnsResetAt(t *testing.T) {
-	clock := newTestClock(time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC))
+	clock := newTestClock(testEpoch)
 	rl := NewRateLimiter(2, time.Minute, WithClock(clock.Now))
 	defer rl.Stop()
 
@@ -276,7 +279,7 @@ func TestAllowWithInfoReturnsResetAt(t *testing.T) {
 		t.Fatalf("first call: allowed=%v remaining=%d", allowed, remaining)
 	}
 	// resetAt should be first timestamp + window = t=0 + 1min
-	expectedReset := time.Date(2024, 1, 1, 0, 1, 0, 0, time.UTC)
+	expectedReset := testEpoch.Add(time.Minute)
 	if !resetAt.Equal(expectedReset) {
 		t.Fatalf("expected resetAt=%v, got %v", expectedReset, resetAt)
 	}
@@ -298,6 +301,18 @@ func TestAllowWithInfoReturnsResetAt(t *testing.T) {
 	}
 	if !resetAt.Equal(expectedReset) {
 		t.Fatalf("expected resetAt=%v, got %v", expectedReset, resetAt)
+	}
+}
+
+func TestLimitAndWindowAccessors(t *testing.T) {
+	rl := NewRateLimiter(42, 5*time.Minute)
+	defer rl.Stop()
+
+	if got := rl.Limit(); got != 42 {
+		t.Fatalf("expected Limit()=42, got %d", got)
+	}
+	if got := rl.Window(); got != 5*time.Minute {
+		t.Fatalf("expected Window()=5m, got %v", got)
 	}
 }
 

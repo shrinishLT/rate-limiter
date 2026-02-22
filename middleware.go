@@ -1,12 +1,26 @@
 package ratelimiter
 
 import (
-	"fmt"
+	"encoding/json"
 	"net"
 	"net/http"
 	"strconv"
 	"time"
 )
+
+// Standard rate-limit HTTP headers.
+const (
+	HeaderRateLimitLimit     = "X-RateLimit-Limit"
+	HeaderRateLimitRemaining = "X-RateLimit-Remaining"
+	HeaderRateLimitWindow    = "X-RateLimit-Window"
+	HeaderRateLimitReset     = "X-RateLimit-Reset"
+	HeaderRetryAfter         = "Retry-After"
+)
+
+// ErrorResponse is the JSON body returned on 429 Too Many Requests.
+type ErrorResponse struct {
+	Error string `json:"error"`
+}
 
 // KeyFunc extracts a rate-limiting key from an HTTP request.
 // Common choices: remote IP, an API key header, or an auth token claim.
@@ -43,7 +57,7 @@ func KeyByHeader(header string) KeyFunc {
 // Rate-limit headers are set on every response:
 //   - X-RateLimit-Limit: maximum requests per window
 //   - X-RateLimit-Remaining: requests remaining (computed atomically with Allow)
-//   - X-RateLimit-Window: window size in seconds
+//   - X-RateLimit-Window: window size in seconds (truncated, not rounded)
 //   - X-RateLimit-Reset: Unix timestamp when the oldest active request expires
 //   - Retry-After: seconds to wait (only on 429 responses)
 func Middleware(rl *RateLimiter, keyFn KeyFunc) func(http.Handler) http.Handler {
@@ -53,22 +67,25 @@ func Middleware(rl *RateLimiter, keyFn KeyFunc) func(http.Handler) http.Handler 
 
 			allowed, remaining, resetAt := rl.AllowWithInfo(key)
 
-			w.Header().Set("X-RateLimit-Limit", strconv.Itoa(rl.limit))
-			w.Header().Set("X-RateLimit-Remaining", strconv.Itoa(remaining))
-			w.Header().Set("X-RateLimit-Window", strconv.Itoa(int(rl.window/time.Second)))
+			w.Header().Set(HeaderRateLimitLimit, strconv.Itoa(rl.Limit()))
+			w.Header().Set(HeaderRateLimitRemaining, strconv.Itoa(remaining))
+			// Truncates sub-second windows to 0; callers needing sub-second
+			// precision should read the Window() accessor directly.
+			w.Header().Set(HeaderRateLimitWindow, strconv.Itoa(int(rl.Window()/time.Second)))
 			if !resetAt.IsZero() {
-				w.Header().Set("X-RateLimit-Reset", strconv.FormatInt(resetAt.Unix(), 10))
+				w.Header().Set(HeaderRateLimitReset, strconv.FormatInt(resetAt.Unix(), 10))
 			}
 
 			if !allowed {
-				retryAfter := int(time.Until(resetAt).Seconds()) + 1
+				// +1 to round up — the slot opens fractionally before the next whole second.
+				retryAfter := int(resetAt.Sub(rl.now()).Seconds()) + 1
 				if retryAfter < 1 {
 					retryAfter = 1
 				}
-				w.Header().Set("Retry-After", strconv.Itoa(retryAfter))
+				w.Header().Set(HeaderRetryAfter, strconv.Itoa(retryAfter))
 				w.Header().Set("Content-Type", "application/json")
 				w.WriteHeader(http.StatusTooManyRequests)
-				fmt.Fprintf(w, `{"error":"rate limit exceeded"}`)
+				json.NewEncoder(w).Encode(ErrorResponse{Error: "rate limit exceeded"})
 				return
 			}
 

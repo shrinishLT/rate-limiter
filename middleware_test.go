@@ -1,6 +1,7 @@
 package ratelimiter
 
 import (
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -9,7 +10,7 @@ import (
 )
 
 func TestMiddlewareAllowsRequests(t *testing.T) {
-	clock := newTestClock(time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC))
+	clock := newTestClock(testEpoch)
 	rl := NewRateLimiter(2, time.Minute, WithClock(clock.Now))
 	defer rl.Stop()
 
@@ -28,23 +29,24 @@ func TestMiddlewareAllowsRequests(t *testing.T) {
 	if rr.Code != http.StatusOK {
 		t.Fatalf("expected 200, got %d", rr.Code)
 	}
-	if got := rr.Header().Get("X-RateLimit-Limit"); got != "2" {
-		t.Fatalf("expected X-RateLimit-Limit=2, got %s", got)
+	if got := rr.Header().Get(HeaderRateLimitLimit); got != "2" {
+		t.Fatalf("expected %s=2, got %s", HeaderRateLimitLimit, got)
 	}
-	if got := rr.Header().Get("X-RateLimit-Remaining"); got != "1" {
-		t.Fatalf("expected X-RateLimit-Remaining=1, got %s", got)
+	if got := rr.Header().Get(HeaderRateLimitRemaining); got != "1" {
+		t.Fatalf("expected %s=1, got %s", HeaderRateLimitRemaining, got)
 	}
 
-	// resetAt = first timestamp (t=0) + 1min window
-	expectedReset := time.Date(2024, 1, 1, 0, 1, 0, 0, time.UTC)
-	gotReset := rr.Header().Get("X-RateLimit-Reset")
+	// resetAt = first timestamp (testEpoch) + 1min window
+	expectedReset := testEpoch.Add(time.Minute)
+	gotReset := rr.Header().Get(HeaderRateLimitReset)
 	if gotReset != strconv.FormatInt(expectedReset.Unix(), 10) {
-		t.Fatalf("expected X-RateLimit-Reset=%d, got %s", expectedReset.Unix(), gotReset)
+		t.Fatalf("expected %s=%d, got %s", HeaderRateLimitReset, expectedReset.Unix(), gotReset)
 	}
 }
 
 func TestMiddlewareRejects(t *testing.T) {
-	rl := NewRateLimiter(1, time.Minute)
+	clock := newTestClock(testEpoch)
+	rl := NewRateLimiter(1, time.Minute, WithClock(clock.Now))
 	defer rl.Stop()
 
 	handler := Middleware(rl, KeyByIP())(
@@ -62,20 +64,33 @@ func TestMiddlewareRejects(t *testing.T) {
 		t.Fatalf("first request: expected 200, got %d", rr.Code)
 	}
 
+	// Advance 10s so Retry-After is predictable.
+	clock.Advance(10 * time.Second)
+
 	// Second request: rate limited.
 	rr = httptest.NewRecorder()
 	handler.ServeHTTP(rr, req)
 	if rr.Code != http.StatusTooManyRequests {
 		t.Fatalf("second request: expected 429, got %d", rr.Code)
 	}
-	if got := rr.Header().Get("Retry-After"); got == "" {
-		t.Fatal("expected Retry-After header on 429")
+	if got := rr.Header().Get(HeaderRetryAfter); got != "51" {
+		// resetAt = epoch + 1min, now = epoch + 10s, diff = 50s, +1 rounding = 51
+		t.Fatalf("expected %s=51, got %s", HeaderRetryAfter, got)
 	}
-	if got := rr.Header().Get("X-RateLimit-Remaining"); got != "0" {
-		t.Fatalf("expected X-RateLimit-Remaining=0, got %s", got)
+	if got := rr.Header().Get(HeaderRateLimitRemaining); got != "0" {
+		t.Fatalf("expected %s=0, got %s", HeaderRateLimitRemaining, got)
 	}
 	if got := rr.Header().Get("Content-Type"); got != "application/json" {
 		t.Fatalf("expected Content-Type=application/json, got %s", got)
+	}
+
+	// Verify JSON body is well-formed.
+	var errResp ErrorResponse
+	if err := json.NewDecoder(rr.Body).Decode(&errResp); err != nil {
+		t.Fatalf("failed to decode JSON body: %v", err)
+	}
+	if errResp.Error != "rate limit exceeded" {
+		t.Fatalf("expected error='rate limit exceeded', got %q", errResp.Error)
 	}
 }
 
