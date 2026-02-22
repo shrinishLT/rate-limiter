@@ -10,8 +10,9 @@ import (
 
 func TestBasicAllowDeny(t *testing.T) {
 	rl := NewRateLimiter(5, time.Minute)
+	defer rl.Stop()
 
-	for i := 0; i < 5; i++ {
+	for i := range 5 {
 		if !rl.Allow("user1") {
 			t.Fatalf("request %d should be allowed", i+1)
 		}
@@ -24,23 +25,22 @@ func TestBasicAllowDeny(t *testing.T) {
 
 func TestPerUserIsolation(t *testing.T) {
 	rl := NewRateLimiter(2, time.Minute)
+	defer rl.Stop()
 
-	// Exhaust user A's limit.
 	rl.Allow("A")
 	rl.Allow("A")
 	if rl.Allow("A") {
 		t.Fatal("user A should be rate limited")
 	}
 
-	// User B should be unaffected.
 	if !rl.Allow("B") {
 		t.Fatal("user B should be allowed")
 	}
 }
 
 func TestWindowExpiry(t *testing.T) {
-	// Use a very short window so the test runs fast.
 	rl := NewRateLimiter(2, 50*time.Millisecond)
+	defer rl.Stop()
 
 	rl.Allow("k")
 	rl.Allow("k")
@@ -48,7 +48,6 @@ func TestWindowExpiry(t *testing.T) {
 		t.Fatal("should be denied before window expires")
 	}
 
-	// Wait for the window to pass.
 	time.Sleep(60 * time.Millisecond)
 
 	if !rl.Allow("k") {
@@ -59,6 +58,7 @@ func TestWindowExpiry(t *testing.T) {
 func TestConcurrentSameKey(t *testing.T) {
 	const limit = 100
 	rl := NewRateLimiter(limit, time.Minute)
+	defer rl.Stop()
 
 	var wg sync.WaitGroup
 	var allowed atomic.Int64
@@ -66,11 +66,11 @@ func TestConcurrentSameKey(t *testing.T) {
 	goroutines := 50
 	requestsPerGoroutine := 10 // 50*10 = 500 total attempts
 
-	for i := 0; i < goroutines; i++ {
+	for range goroutines {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			for j := 0; j < requestsPerGoroutine; j++ {
+			for range requestsPerGoroutine {
 				if rl.Allow("shared") {
 					allowed.Add(1)
 				}
@@ -89,16 +89,17 @@ func TestConcurrentSameKey(t *testing.T) {
 func TestConcurrentMultipleKeys(t *testing.T) {
 	const limit = 10
 	rl := NewRateLimiter(limit, time.Minute)
+	defer rl.Stop()
 
 	var wg sync.WaitGroup
 	keys := 20
 
-	for i := 0; i < keys; i++ {
+	for i := range keys {
 		wg.Add(1)
 		go func(key string) {
 			defer wg.Done()
 			var allowed int
-			for j := 0; j < limit+5; j++ {
+			for range limit + 5 {
 				if rl.Allow(key) {
 					allowed++
 				}
@@ -114,6 +115,7 @@ func TestConcurrentMultipleKeys(t *testing.T) {
 
 func TestZeroLimit(t *testing.T) {
 	rl := NewRateLimiter(0, time.Minute)
+	defer rl.Stop()
 
 	if rl.Allow("anyone") {
 		t.Fatal("zero limit should reject all requests")
@@ -122,6 +124,7 @@ func TestZeroLimit(t *testing.T) {
 
 func TestSingleRequestLimit(t *testing.T) {
 	rl := NewRateLimiter(1, time.Minute)
+	defer rl.Stop()
 
 	if !rl.Allow("user") {
 		t.Fatal("first request should be allowed")
@@ -133,6 +136,7 @@ func TestSingleRequestLimit(t *testing.T) {
 
 func TestEmptyKey(t *testing.T) {
 	rl := NewRateLimiter(2, time.Minute)
+	defer rl.Stop()
 
 	if !rl.Allow("") {
 		t.Fatal("empty key first request should be allowed")
@@ -143,4 +147,47 @@ func TestEmptyKey(t *testing.T) {
 	if rl.Allow("") {
 		t.Fatal("empty key third request should be denied")
 	}
+}
+
+func TestRemaining(t *testing.T) {
+	rl := NewRateLimiter(3, time.Minute)
+	defer rl.Stop()
+
+	if got := rl.Remaining("x"); got != 3 {
+		t.Fatalf("expected 3 remaining, got %d", got)
+	}
+
+	rl.Allow("x")
+	if got := rl.Remaining("x"); got != 2 {
+		t.Fatalf("expected 2 remaining, got %d", got)
+	}
+
+	rl.Allow("x")
+	rl.Allow("x")
+	if got := rl.Remaining("x"); got != 0 {
+		t.Fatalf("expected 0 remaining, got %d", got)
+	}
+}
+
+func TestReset(t *testing.T) {
+	rl := NewRateLimiter(2, time.Minute)
+	defer rl.Stop()
+
+	rl.Allow("user")
+	rl.Allow("user")
+	if rl.Allow("user") {
+		t.Fatal("should be denied before reset")
+	}
+
+	rl.Reset("user")
+
+	if !rl.Allow("user") {
+		t.Fatal("should be allowed after reset")
+	}
+}
+
+func TestStopIsIdempotent(t *testing.T) {
+	rl := NewRateLimiter(5, time.Minute)
+	rl.Stop()
+	rl.Stop() // must not panic
 }
