@@ -3,10 +3,12 @@
 //
 // Each key (user, API key, IP, etc.) gets an independent request budget.
 // The limiter tracks timestamps of allowed requests and rejects new ones
-// once the budget is exhausted within the rolling window.
+// once the budget is exhausted within the rolling window. Budgets replenish
+// automatically as old timestamps age out
 package ratelimiter
 
 import (
+	"sort"
 	"sync"
 	"time"
 )
@@ -15,19 +17,17 @@ type clientWindow struct {
 	timestamps []time.Time
 }
 
-// prune removes timestamps older than cutoff and re-allocates the slice
-// to release memory held by expired entries.
+// prune removes timestamps older than cutoff using binary search (O(log n))
+// and re-allocates the slice to release memory held by expired entries.
 func (cw *clientWindow) prune(cutoff time.Time) {
-	i := 0
-	for i < len(cw.timestamps) && cw.timestamps[i].Before(cutoff) {
-		i++
-	}
+	i := sort.Search(len(cw.timestamps), func(j int) bool {
+		return !cw.timestamps[j].Before(cutoff)
+	})
 	if i == 0 {
 		return
 	}
-	// Copy to a new slice so the old backing array can be GC'd.
 	remaining := len(cw.timestamps) - i
-	fresh := make([]time.Time, remaining, remaining)
+	fresh := make([]time.Time, remaining)
 	copy(fresh, cw.timestamps[i:])
 	cw.timestamps = fresh
 }
@@ -44,6 +44,7 @@ type RateLimiter struct {
 	window  time.Duration
 	mu      sync.Mutex
 	clients map[string]*clientWindow
+	now     func() time.Time // injectable clock; defaults to time.Now
 
 	// cleanup goroutine lifecycle
 	stopOnce sync.Once
@@ -52,15 +53,19 @@ type RateLimiter struct {
 
 // NewRateLimiter creates a rate limiter that allows up to limit requests
 // per window duration for each distinct key.
-//
-// A background goroutine periodically evicts keys that have had no
-// activity within the window. Call [RateLimiter.Stop] to release
-// resources when the limiter is no longer needed.
 func NewRateLimiter(limit int, window time.Duration) *RateLimiter {
+	if limit < 0 {
+		panic("ratelimiter: limit must be non-negative")
+	}
+	if window <= 0 {
+		panic("ratelimiter: window must be positive")
+	}
+
 	rl := &RateLimiter{
 		limit:   limit,
 		window:  window,
 		clients: make(map[string]*clientWindow),
+		now:     time.Now,
 		stopCh:  make(chan struct{}),
 	}
 	go rl.cleanup()
@@ -69,11 +74,23 @@ func NewRateLimiter(limit int, window time.Duration) *RateLimiter {
 
 // Allow reports whether a request for the given key is permitted.
 // It returns true if the request is within the rate limit, false otherwise.
+//
+// Allow still functions correctly after [RateLimiter.Stop] is called;
+// only the background cleanup of stale entries is disabled.
 func (rl *RateLimiter) Allow(key string) bool {
+	allowed, _, _ := rl.allowWithInfo(key)
+	return allowed
+}
+
+// allowWithInfo is the core logic: prune, check, append — all under one lock.
+// Returns whether the request was allowed, the remaining budget, and the time
+// at which the oldest active timestamp expires (zero if no active timestamps).
+// Used by middleware to avoid a TOCTOU race between Allow and Remaining.
+func (rl *RateLimiter) allowWithInfo(key string) (allowed bool, remaining int, resetAt time.Time) {
 	rl.mu.Lock()
 	defer rl.mu.Unlock()
 
-	now := time.Now()
+	now := rl.now()
 	cutoff := now.Add(-rl.window)
 
 	cw, ok := rl.clients[key]
@@ -85,11 +102,18 @@ func (rl *RateLimiter) Allow(key string) bool {
 	cw.prune(cutoff)
 
 	if len(cw.timestamps) >= rl.limit {
-		return false
+		if len(cw.timestamps) > 0 {
+			resetAt = cw.timestamps[0].Add(rl.window)
+		}
+		return false, 0, resetAt
 	}
 
 	cw.timestamps = append(cw.timestamps, now)
-	return true
+	remaining = rl.limit - len(cw.timestamps)
+	if len(cw.timestamps) > 0 {
+		resetAt = cw.timestamps[0].Add(rl.window)
+	}
+	return true, remaining, resetAt
 }
 
 // Remaining returns the number of requests the key can still make
@@ -103,18 +127,16 @@ func (rl *RateLimiter) Remaining(key string) int {
 		return rl.limit
 	}
 
-	cutoff := time.Now().Add(-rl.window)
+	cutoff := rl.now().Add(-rl.window)
 	cw.prune(cutoff)
 
-	r := rl.limit - len(cw.timestamps)
-	if r < 0 {
-		return 0
-	}
-	return r
+	return rl.limit - len(cw.timestamps)
 }
 
 // Reset clears all recorded timestamps for the given key,
 // immediately restoring its full request budget.
+// This is an admin override — not needed for normal operation
+// since budgets replenish automatically as the window slides.
 func (rl *RateLimiter) Reset(key string) {
 	rl.mu.Lock()
 	defer rl.mu.Unlock()
@@ -122,15 +144,23 @@ func (rl *RateLimiter) Reset(key string) {
 }
 
 // Stop terminates the background cleanup goroutine.
-// It is safe to call multiple times.
+// It is safe to call multiple times. The limiter remains functional
+// after Stop, but stale entries will no longer be evicted automatically.
 func (rl *RateLimiter) Stop() {
 	rl.stopOnce.Do(func() { close(rl.stopCh) })
 }
 
 // cleanup periodically removes map entries for keys with no active
 // timestamps, preventing unbounded memory growth from short-lived clients.
+// The interval is capped at 1 minute so that long windows (e.g. 24h)
+// don't delay eviction excessively.
 func (rl *RateLimiter) cleanup() {
-	ticker := time.NewTicker(rl.window)
+	interval := rl.window
+	if interval > time.Minute {
+		interval = time.Minute
+	}
+
+	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 
 	for {
@@ -139,7 +169,7 @@ func (rl *RateLimiter) cleanup() {
 			return
 		case <-ticker.C:
 			rl.mu.Lock()
-			cutoff := time.Now().Add(-rl.window)
+			cutoff := rl.now().Add(-rl.window)
 			for key, cw := range rl.clients {
 				cw.prune(cutoff)
 				if len(cw.timestamps) == 0 {
