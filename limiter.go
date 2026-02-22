@@ -55,7 +55,6 @@ type RateLimiter struct {
 }
 
 // NewRateLimiter creates a rate limiter allowing limit requests per window per key.
-// Panics if limit < 0 or window <= 0. Call [RateLimiter.Stop] when done.
 func NewRateLimiter(limit int, window time.Duration, opts ...Option) *RateLimiter {
 	if limit < 0 {
 		panic("ratelimiter: limit must be non-negative")
