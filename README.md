@@ -7,7 +7,7 @@ Each key (user ID, API key, IP address, etc.) gets an independent request budget
 ## Install
 
 ```bash
-go get github.com/shrinishv/rate-limiter
+go get github.com/shrinishLT/rate-limiter
 ```
 
 ## Core Library Usage
@@ -19,7 +19,7 @@ import (
     "fmt"
     "time"
 
-    ratelimiter "github.com/shrinishv/rate-limiter"
+    ratelimiter "github.com/shrinishLT/rate-limiter"
 )
 
 func main() {
@@ -54,7 +54,7 @@ import (
     "net/http"
     "time"
 
-    ratelimiter "github.com/shrinishv/rate-limiter"
+    ratelimiter "github.com/shrinishLT/rate-limiter"
 )
 
 func main() {
