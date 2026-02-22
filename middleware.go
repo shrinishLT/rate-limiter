@@ -1,6 +1,7 @@
 package ratelimiter
 
 import (
+	"fmt"
 	"net"
 	"net/http"
 	"strconv"
@@ -37,7 +38,7 @@ func KeyByHeader(header string) KeyFunc {
 // using the provided [RateLimiter] and key extraction function.
 //
 // Allowed requests are passed through to next. Rejected requests
-// receive a 429 Too Many Requests response with a Retry-After header.
+// receive a 429 Too Many Requests JSON response with a Retry-After header.
 //
 // Rate-limit headers are set on every response:
 //   - X-RateLimit-Limit: maximum requests per window
@@ -50,7 +51,7 @@ func Middleware(rl *RateLimiter, keyFn KeyFunc) func(http.Handler) http.Handler 
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			key := keyFn(r)
 
-			allowed, remaining, resetAt := rl.allowWithInfo(key)
+			allowed, remaining, resetAt := rl.AllowWithInfo(key)
 
 			w.Header().Set("X-RateLimit-Limit", strconv.Itoa(rl.limit))
 			w.Header().Set("X-RateLimit-Remaining", strconv.Itoa(remaining))
@@ -65,7 +66,9 @@ func Middleware(rl *RateLimiter, keyFn KeyFunc) func(http.Handler) http.Handler 
 					retryAfter = 1
 				}
 				w.Header().Set("Retry-After", strconv.Itoa(retryAfter))
-				http.Error(w, "rate limit exceeded", http.StatusTooManyRequests)
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusTooManyRequests)
+				fmt.Fprintf(w, `{"error":"rate limit exceeded"}`)
 				return
 			}
 

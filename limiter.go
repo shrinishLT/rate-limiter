@@ -4,7 +4,7 @@
 // Each key (user, API key, IP, etc.) gets an independent request budget.
 // The limiter tracks timestamps of allowed requests and rejects new ones
 // once the budget is exhausted within the rolling window. Budgets replenish
-// automatically as old timestamps age out
+// automatically as old timestamps age out.
 package ratelimiter
 
 import (
@@ -32,6 +32,18 @@ func (cw *clientWindow) prune(cutoff time.Time) {
 	cw.timestamps = fresh
 }
 
+// Option configures a [RateLimiter]. Pass options to [NewRateLimiter].
+type Option func(*RateLimiter)
+
+// WithClock overrides the time source used by the rate limiter.
+// The provided function must be safe for concurrent use.
+// This is primarily useful for testing with a fake clock.
+func WithClock(clock func() time.Time) Option {
+	return func(rl *RateLimiter) {
+		rl.now = clock
+	}
+}
+
 // RateLimiter implements a sliding window log rate limiter.
 //
 // It is safe for concurrent use by multiple goroutines.
@@ -44,7 +56,7 @@ type RateLimiter struct {
 	window  time.Duration
 	mu      sync.Mutex
 	clients map[string]*clientWindow
-	now     func() time.Time // injectable clock; defaults to time.Now
+	now     func() time.Time
 
 	// cleanup goroutine lifecycle
 	stopOnce sync.Once
@@ -53,7 +65,13 @@ type RateLimiter struct {
 
 // NewRateLimiter creates a rate limiter that allows up to limit requests
 // per window duration for each distinct key.
-func NewRateLimiter(limit int, window time.Duration) *RateLimiter {
+//
+// It panics if limit is negative or window is not positive.
+//
+// A background goroutine periodically evicts keys that have had no
+// activity within the window. Call [RateLimiter.Stop] to release
+// resources when the limiter is no longer needed.
+func NewRateLimiter(limit int, window time.Duration, opts ...Option) *RateLimiter {
 	if limit < 0 {
 		panic("ratelimiter: limit must be non-negative")
 	}
@@ -68,6 +86,9 @@ func NewRateLimiter(limit int, window time.Duration) *RateLimiter {
 		now:     time.Now,
 		stopCh:  make(chan struct{}),
 	}
+	for _, opt := range opts {
+		opt(rl)
+	}
 	go rl.cleanup()
 	return rl
 }
@@ -78,15 +99,17 @@ func NewRateLimiter(limit int, window time.Duration) *RateLimiter {
 // Allow still functions correctly after [RateLimiter.Stop] is called;
 // only the background cleanup of stale entries is disabled.
 func (rl *RateLimiter) Allow(key string) bool {
-	allowed, _, _ := rl.allowWithInfo(key)
+	allowed, _, _ := rl.AllowWithInfo(key)
 	return allowed
 }
 
-// allowWithInfo is the core logic: prune, check, append — all under one lock.
-// Returns whether the request was allowed, the remaining budget, and the time
-// at which the oldest active timestamp expires (zero if no active timestamps).
-// Used by middleware to avoid a TOCTOU race between Allow and Remaining.
-func (rl *RateLimiter) allowWithInfo(key string) (allowed bool, remaining int, resetAt time.Time) {
+// AllowWithInfo is like [RateLimiter.Allow] but additionally returns the
+// remaining request budget and the time at which the oldest active request
+// expires. All three values are computed atomically under a single lock,
+// avoiding a TOCTOU race between separate Allow and Remaining calls.
+//
+// resetAt is the zero value if there are no active timestamps for the key.
+func (rl *RateLimiter) AllowWithInfo(key string) (allowed bool, remaining int, resetAt time.Time) {
 	rl.mu.Lock()
 	defer rl.mu.Unlock()
 
@@ -152,12 +175,15 @@ func (rl *RateLimiter) Stop() {
 
 // cleanup periodically removes map entries for keys with no active
 // timestamps, preventing unbounded memory growth from short-lived clients.
-// The interval is capped at 1 minute so that long windows (e.g. 24h)
-// don't delay eviction excessively.
+// The interval is clamped to [1s, 1min] so tiny windows don't cause
+// aggressive ticking and long windows don't delay eviction excessively.
 func (rl *RateLimiter) cleanup() {
 	interval := rl.window
 	if interval > time.Minute {
 		interval = time.Minute
+	}
+	if interval < time.Second {
+		interval = time.Second
 	}
 
 	ticker := time.NewTicker(interval)

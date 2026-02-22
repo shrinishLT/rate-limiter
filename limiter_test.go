@@ -2,11 +2,35 @@ package ratelimiter
 
 import (
 	"fmt"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 )
+
+// testClock provides a mutex-protected fake clock safe for concurrent use
+// by both the test goroutine and the background cleanup goroutine.
+type testClock struct {
+	mu  sync.Mutex
+	now time.Time
+}
+
+func newTestClock(t time.Time) *testClock {
+	return &testClock{now: t}
+}
+
+func (c *testClock) Now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.now
+}
+
+func (c *testClock) Advance(d time.Duration) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.now = c.now.Add(d)
+}
 
 func TestBasicAllowDeny(t *testing.T) {
 	rl := NewRateLimiter(5, time.Minute)
@@ -39,11 +63,9 @@ func TestPerUserIsolation(t *testing.T) {
 }
 
 func TestWindowExpiry(t *testing.T) {
-	rl := NewRateLimiter(2, time.Minute)
+	clock := newTestClock(time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC))
+	rl := NewRateLimiter(2, time.Minute, WithClock(clock.Now))
 	defer rl.Stop()
-
-	fakeNow := time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC)
-	rl.now = func() time.Time { return fakeNow }
 
 	rl.Allow("k")
 	rl.Allow("k")
@@ -52,7 +74,7 @@ func TestWindowExpiry(t *testing.T) {
 	}
 
 	// Advance past the window — requests auto-replenish.
-	fakeNow = fakeNow.Add(61 * time.Second)
+	clock.Advance(61 * time.Second)
 
 	if !rl.Allow("k") {
 		t.Fatal("should be allowed after window expires")
@@ -60,14 +82,12 @@ func TestWindowExpiry(t *testing.T) {
 }
 
 func TestWindowPartialExpiry(t *testing.T) {
-	rl := NewRateLimiter(2, time.Minute)
+	clock := newTestClock(time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC))
+	rl := NewRateLimiter(2, time.Minute, WithClock(clock.Now))
 	defer rl.Stop()
 
-	fakeNow := time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC)
-	rl.now = func() time.Time { return fakeNow }
-
 	rl.Allow("k") // t=0s
-	fakeNow = fakeNow.Add(30 * time.Second)
+	clock.Advance(30 * time.Second)
 	rl.Allow("k") // t=30s
 
 	if rl.Allow("k") {
@@ -75,7 +95,7 @@ func TestWindowPartialExpiry(t *testing.T) {
 	}
 
 	// Advance to t=61s — first request expires, second still active.
-	fakeNow = fakeNow.Add(31 * time.Second)
+	clock.Advance(31 * time.Second)
 
 	if !rl.Allow("k") {
 		t.Fatal("should allow one more after first request expired")
@@ -149,7 +169,6 @@ func TestConcurrentAllowAndReset(t *testing.T) {
 
 	var wg sync.WaitGroup
 
-	// Goroutines calling Allow.
 	for range 10 {
 		wg.Add(1)
 		go func() {
@@ -160,7 +179,6 @@ func TestConcurrentAllowAndReset(t *testing.T) {
 		}()
 	}
 
-	// Goroutines calling Reset.
 	for range 5 {
 		wg.Add(1)
 		go func() {
@@ -172,7 +190,6 @@ func TestConcurrentAllowAndReset(t *testing.T) {
 	}
 
 	wg.Wait()
-	// No panics or races = pass.
 }
 
 func TestZeroLimit(t *testing.T) {
@@ -232,11 +249,9 @@ func TestRemaining(t *testing.T) {
 }
 
 func TestRemainingReplenishes(t *testing.T) {
-	rl := NewRateLimiter(2, time.Minute)
+	clock := newTestClock(time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC))
+	rl := NewRateLimiter(2, time.Minute, WithClock(clock.Now))
 	defer rl.Stop()
-
-	fakeNow := time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC)
-	rl.now = func() time.Time { return fakeNow }
 
 	rl.Allow("k")
 	rl.Allow("k")
@@ -244,10 +259,45 @@ func TestRemainingReplenishes(t *testing.T) {
 		t.Fatalf("expected 0 remaining, got %d", got)
 	}
 
-	fakeNow = fakeNow.Add(61 * time.Second)
+	clock.Advance(61 * time.Second)
 
 	if got := rl.Remaining("k"); got != 2 {
 		t.Fatalf("expected 2 remaining after window, got %d", got)
+	}
+}
+
+func TestAllowWithInfoReturnsResetAt(t *testing.T) {
+	clock := newTestClock(time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC))
+	rl := NewRateLimiter(2, time.Minute, WithClock(clock.Now))
+	defer rl.Stop()
+
+	allowed, remaining, resetAt := rl.AllowWithInfo("k")
+	if !allowed || remaining != 1 {
+		t.Fatalf("first call: allowed=%v remaining=%d", allowed, remaining)
+	}
+	// resetAt should be first timestamp + window = t=0 + 1min
+	expectedReset := time.Date(2024, 1, 1, 0, 1, 0, 0, time.UTC)
+	if !resetAt.Equal(expectedReset) {
+		t.Fatalf("expected resetAt=%v, got %v", expectedReset, resetAt)
+	}
+
+	clock.Advance(10 * time.Second)
+	allowed, remaining, resetAt = rl.AllowWithInfo("k")
+	if !allowed || remaining != 0 {
+		t.Fatalf("second call: allowed=%v remaining=%d", allowed, remaining)
+	}
+	// resetAt still references the oldest timestamp (t=0) + window
+	if !resetAt.Equal(expectedReset) {
+		t.Fatalf("expected resetAt=%v, got %v", expectedReset, resetAt)
+	}
+
+	// Third call: denied
+	allowed, remaining, resetAt = rl.AllowWithInfo("k")
+	if allowed || remaining != 0 {
+		t.Fatalf("third call: allowed=%v remaining=%d", allowed, remaining)
+	}
+	if !resetAt.Equal(expectedReset) {
+		t.Fatalf("expected resetAt=%v, got %v", expectedReset, resetAt)
 	}
 }
 
@@ -316,11 +366,15 @@ func TestNewRateLimiterPanicsOnNegativeWindow(t *testing.T) {
 	NewRateLimiter(10, -time.Second)
 }
 
-func BenchmarkAllowSingleKey(b *testing.B) {
-	rl := NewRateLimiter(b.N, time.Minute)
+// Benchmarks use fixed limits to measure steady-state performance,
+// not unbounded slice growth.
+
+func BenchmarkAllowSteadyState(b *testing.B) {
+	// After 1000 allowed requests the rest are denied (fast path).
+	// This measures realistic mixed throughput for a single key.
+	rl := NewRateLimiter(1000, time.Minute)
 	defer rl.Stop()
 
-	b.ResetTimer()
 	for range b.N {
 		rl.Allow("key")
 	}
@@ -337,11 +391,11 @@ func BenchmarkAllowDenied(b *testing.B) {
 	}
 }
 
-func BenchmarkAllowParallel(b *testing.B) {
-	rl := NewRateLimiter(b.N, time.Minute)
+func BenchmarkAllowParallelContention(b *testing.B) {
+	// Fixed limit; measures mutex contention across goroutines on a single key.
+	rl := NewRateLimiter(1000, time.Minute)
 	defer rl.Stop()
 
-	b.ResetTimer()
 	b.RunParallel(func(pb *testing.PB) {
 		for pb.Next() {
 			rl.Allow("key")
@@ -355,7 +409,7 @@ func BenchmarkAllowDistinctKeys(b *testing.B) {
 
 	keys := make([]string, b.N)
 	for i := range b.N {
-		keys[i] = fmt.Sprintf("key-%d", i)
+		keys[i] = strconv.Itoa(i)
 	}
 
 	b.ResetTimer()

@@ -3,12 +3,14 @@ package ratelimiter
 import (
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"testing"
 	"time"
 )
 
 func TestMiddlewareAllowsRequests(t *testing.T) {
-	rl := NewRateLimiter(2, time.Minute)
+	clock := newTestClock(time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC))
+	rl := NewRateLimiter(2, time.Minute, WithClock(clock.Now))
 	defer rl.Stop()
 
 	handler := Middleware(rl, KeyByHeader("X-API-Key"))(
@@ -32,8 +34,12 @@ func TestMiddlewareAllowsRequests(t *testing.T) {
 	if got := rr.Header().Get("X-RateLimit-Remaining"); got != "1" {
 		t.Fatalf("expected X-RateLimit-Remaining=1, got %s", got)
 	}
-	if got := rr.Header().Get("X-RateLimit-Reset"); got == "" {
-		t.Fatal("expected X-RateLimit-Reset to be set")
+
+	// resetAt = first timestamp (t=0) + 1min window
+	expectedReset := time.Date(2024, 1, 1, 0, 1, 0, 0, time.UTC)
+	gotReset := rr.Header().Get("X-RateLimit-Reset")
+	if gotReset != strconv.FormatInt(expectedReset.Unix(), 10) {
+		t.Fatalf("expected X-RateLimit-Reset=%d, got %s", expectedReset.Unix(), gotReset)
 	}
 }
 
@@ -67,6 +73,9 @@ func TestMiddlewareRejects(t *testing.T) {
 	}
 	if got := rr.Header().Get("X-RateLimit-Remaining"); got != "0" {
 		t.Fatalf("expected X-RateLimit-Remaining=0, got %s", got)
+	}
+	if got := rr.Header().Get("Content-Type"); got != "application/json" {
+		t.Fatalf("expected Content-Type=application/json, got %s", got)
 	}
 }
 

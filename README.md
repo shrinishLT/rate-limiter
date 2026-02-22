@@ -95,12 +95,14 @@ The middleware sets standard rate-limit headers on every response:
 
 | Function / Method | Description |
 |---|---|
-| `NewRateLimiter(limit int, window time.Duration)` | Create a new rate limiter; panics if limit < 0 or window <= 0 |
+| `NewRateLimiter(limit, window, ...Option)` | Create a new rate limiter; panics if limit < 0 or window <= 0 |
+| `WithClock(func() time.Time)` | Option to override the time source (useful for testing) |
 | `Allow(key string) bool` | Check and consume one request; returns `true` if allowed |
+| `AllowWithInfo(key) (bool, int, time.Time)` | Like Allow but also returns remaining budget and reset time atomically |
 | `Remaining(key string) int` | Peek at remaining budget without consuming a request |
 | `Reset(key string)` | Manually clear a key's history (admin override — not needed for normal operation since budgets auto-replenish) |
 | `Stop()` | Stop the background cleanup goroutine |
-| `Middleware(rl, keyFn) func(http.Handler) http.Handler` | Wrap an HTTP handler with rate limiting |
+| `Middleware(rl, keyFn) func(http.Handler) http.Handler` | Wrap an HTTP handler with rate limiting (JSON 429 response) |
 | `KeyByIP()` | Key extractor using `RemoteAddr` (port stripped) |
 | `KeyByHeader(name)` | Key extractor using an HTTP header value |
 
