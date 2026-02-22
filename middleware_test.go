@@ -89,8 +89,8 @@ func TestMiddlewareRejects(t *testing.T) {
 	if err := json.NewDecoder(rr.Body).Decode(&errResp); err != nil {
 		t.Fatalf("failed to decode JSON body: %v", err)
 	}
-	if errResp.Error != "rate limit exceeded" {
-		t.Fatalf("expected error='rate limit exceeded', got %q", errResp.Error)
+	if errResp.Error != ErrRateLimitExceeded {
+		t.Fatalf("expected error=%q, got %q", ErrRateLimitExceeded, errResp.Error)
 	}
 }
 

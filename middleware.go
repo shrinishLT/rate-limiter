@@ -17,6 +17,9 @@ const (
 	HeaderRetryAfter         = "Retry-After"
 )
 
+// ErrRateLimitExceeded is the error message returned in 429 responses.
+const ErrRateLimitExceeded = "rate limit exceeded"
+
 // ErrorResponse is the JSON body returned on 429 Too Many Requests.
 type ErrorResponse struct {
 	Error string `json:"error"`
@@ -85,7 +88,7 @@ func Middleware(rl *RateLimiter, keyFn KeyFunc) func(http.Handler) http.Handler 
 				w.Header().Set(HeaderRetryAfter, strconv.Itoa(retryAfter))
 				w.Header().Set("Content-Type", "application/json")
 				w.WriteHeader(http.StatusTooManyRequests)
-				json.NewEncoder(w).Encode(ErrorResponse{Error: "rate limit exceeded"})
+				_ = json.NewEncoder(w).Encode(ErrorResponse{Error: ErrRateLimitExceeded})
 				return
 			}
 
