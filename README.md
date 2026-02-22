@@ -122,9 +122,32 @@ This avoids the burst-at-boundary problem of fixed windows. Because old timestam
 
 A background goroutine periodically evicts keys with no active timestamps to prevent memory growth from short-lived clients.
 
-### Trade-offs
+### Why Sliding Window Log over Fixed Window?
 
-Each request stores a `time.Time` (24 bytes). At high request volumes (e.g. 10k req/min/key), this is ~240KB per key. For use cases where memory per key matters more than per-request precision, a counter-based sliding window (fixed + proportional previous window) uses O(1) memory per key and may be more appropriate.
+**Fixed window** divides time into discrete buckets (e.g. 12:00–12:01, 12:01–12:02). The problem: a user can send N requests at 12:00:59 and N more at 12:01:00 — 2N requests in 2 seconds while technically respecting "N per minute" in each bucket.
+
+```
+Fixed window (limit=5):
+  |-----window 1-----|-----window 2-----|
+  ·····         ●●●●●|●●●●●              ← 10 requests in 2 seconds, all allowed
+```
+
+**Sliding window log** tracks exact timestamps in a rolling window anchored to "now". There are no boundary edges to exploit — at any point in time, only N requests are allowed in the preceding minute.
+
+```
+Sliding window (limit=5):
+  now-60s                              now
+  |================window==============|
+  ●  ●    ●      ●        ●           ← 5 in window → next request denied
+```
+
+We chose the sliding window log because it gives exact enforcement with no burst loopholes. The cost is O(N) memory per key (one timestamp per request in the window), versus O(1) for a fixed window counter. For typical rate limits (hundreds of req/min/key), this is negligible.
+
+| Approach | Accuracy | Memory/key | Burst-at-boundary |
+|---|---|---|---|
+| Fixed window | Approximate | O(1) | Yes |
+| Sliding window counter | Approximate | O(1) | Reduced, not eliminated |
+| **Sliding window log** | **Exact** | **O(N)** | **No** |
 
 ## Running Tests
 
